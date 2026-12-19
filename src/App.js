@@ -1,29 +1,43 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import Categories from './components/Categories';
 import ProductList from './components/ProductList';
 import Checkout from './components/Checkout';
 import SearchBar from './components/SearchBar';
-import axios from 'axios';
 import AnimatedNumber from './components/AnimatedNumber';
 import { formatPrice } from './utils';
 import { useLiveCatalog, updateCartPrices, pricesDiffer } from './liveCatalog';
 import { loadLastOrder, saveLastOrder } from './orderStorage';
-import { loadPendingOrder, preparePendingOrder, clearPendingOrder } from './pendingOrder';
+import { loadCart, restoreCart, saveCart } from './cartStorage';
+import { loadPendingOrder, preparePendingOrder, clearPendingOrder, postOrder, trackOrder } from './pendingOrder';
 
 
 const App = () => {
   const [products, setProducts] = useState([]);
   const [filteredProducts, setFilteredProducts] = useState([]);
-  const [cart, setCart] = useState([]);
   const [lastOrder, setLastOrder] = useState(loadLastOrder);
   const [view, setView] = useState('categories'); // 'categories', 'products', 'checkout'
   const [pendingOrder, setPendingOrder] = useState(loadPendingOrder);
-  const { catalog, refresh: refreshCatalog } = useLiveCatalog(Boolean(pendingOrder));
+  const firstRequest = useRef(null);
+  const [waiting, setWaiting] = useState(false);
+  const [checkoutDetails, setCheckoutDetails] = useState(null);
+  const { catalog } = useLiveCatalog(Boolean(pendingOrder));
+  const [draft] = useState(() => loadCart(catalog));
+  const [cart, setCart] = useState(draft.items);
+  const [missingCount, setMissingCount] = useState(draft.missing.length);
+  const [storageFailed, setStorageFailed] = useState(false);
+  const checkoutBackView = useRef('categories');
   const categories = catalog.categories;
   const allProducts = catalog.productsByCategory;
   const [priceNotice, setPriceNotice] = useState(false);
   const cartRef = useRef(cart);
   cartRef.current = cart;
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+
+  useLayoutEffect(() => {
+    // While awaiting confirmation, the frozen request takes priority over the draft.
+    if (!pendingOrder) setStorageFailed(!saveCart(cart));
+  }, [cart, pendingOrder]);
 
   useEffect(() => {
     const byId = new Map(Object.values(catalog.productsByCategory).flat().map((p) => [p.id, p]));
@@ -41,51 +55,41 @@ const App = () => {
 
   useEffect(() => {
     if (!pendingOrder) return undefined;
-    let stopped = false;
-    let timer;
-    let submit = false;
-    let failures = 0;
-    const check = async () => {
-      try {
-        const response = submit
-          ? await axios.post('/api/submit-order', pendingOrder, { timeout: 45000 })
-          : await axios.get('/api/order-status', { params: { orderId: pendingOrder.orderId }, timeout: 45000 });
-        if (stopped) return;
-        submit = false;
-        failures = 0;
-        if (response.data.status === 'confirmed') {
-          clearPendingOrder(pendingOrder.orderId);
-          setLastOrder(saveLastOrder(pendingOrder.items));
-          setCart([]);
-          setView('categories');
-          setPendingOrder(null);
-          alert(response.data.testMode
-            ? 'Тестовый заказ сохранён на компьютере. В Telegram и Google Sheets ничего не отправлено.'
-            : 'Мы приняли ваш заказ!');
-          return;
-        }
-      } catch (error) {
-        if (stopped) return;
-        if (error.response?.status === 404) submit = true;
-        else if (submit && [400, 409].includes(error.response?.status)) {
-          clearPendingOrder(pendingOrder.orderId);
-          setPendingOrder(null);
-          setCart(pendingOrder.items);
-          setView('checkout');
-          refreshCatalog().catch(() => {});
-          alert(error.response.data?.error || 'Проверьте заказ.');
-          return;
-        } else {
-          failures++;
-          // The result of POST may be unknown: first check the same ID, never generate another.
-          submit = false;
-        }
-      }
-      if (!stopped) timer = setTimeout(check, submit ? 100 : Math.min(30000, 5000 * (failures + 1)));
-    };
-    check();
-    return () => { stopped = true; clearTimeout(timer); };
-  }, [pendingOrder, refreshCatalog]);
+    return trackOrder(pendingOrder, firstRequest.current, {
+      waiting: () => setWaiting(true),
+      confirmed: (data) => {
+        // Finish storage changes before showing the blocking confirmation dialog.
+        saveCart([]);
+        setLastOrder(saveLastOrder(pendingOrder.items));
+        clearPendingOrder(pendingOrder.orderId);
+        firstRequest.current = null;
+        setWaiting(false);
+        setMissingCount(0);
+        setPriceNotice(false);
+        setCheckoutDetails(null);
+        setCart([]);
+        setView('categories');
+        setPendingOrder(null);
+        alert(data.testMode
+          ? 'Тестовый заказ сохранён на компьютере. В Telegram и Google Sheets ничего не отправлено.'
+          : 'Мы приняли ваш заказ!');
+      },
+      rejected: (message) => {
+        const restored = restoreCart(pendingOrder.items, catalogRef.current);
+        saveCart(restored.items);
+        clearPendingOrder(pendingOrder.orderId);
+        firstRequest.current = null;
+        setWaiting(false);
+        setCheckoutDetails(pendingOrder);
+        setMissingCount(restored.missing.length);
+        setCart(restored.items);
+        setView(restored.items.length ? 'checkout' : 'categories');
+        // Unpausing useLiveCatalog refreshes prices before the next confirmation.
+        setPendingOrder(null);
+        alert(message);
+      },
+    });
+  }, [pendingOrder]);
   const handleSelectCategory = (categoryName) => {
     const categoryProducts = allProducts[categoryName] || [];
     setProducts(categoryProducts);
@@ -185,35 +189,21 @@ const handleSearch = (term) => {
       alert('Ваша корзина пуста.');
       return;
     }
+    checkoutBackView.current = view;
     setView('checkout');
   };
 
   const handleOrderSubmit = async (orderDetails) => {
-    let current;
-    try {
-      current = await refreshCatalog();
-      if (!current) throw new Error('Catalog unavailable');
-    } catch {
-      alert('Не удалось проверить актуальные цены. Заказ не отправлен. Проверьте подключение и попробуйте ещё раз.');
-      return;
-    }
-    const refreshedCart = updateCartPrices(cartRef.current, current);
-    if (!refreshedCart.length) {
+    if (!cart.length) {
       alert('Ваша корзина пуста.');
       return;
     }
-    if (pricesDiffer(cart, updateCartPrices(cart, current))) {
-      setCart(refreshedCart);
-      setPriceNotice(true);
-      alert('Цены обновились. Проверьте сумму и нажмите оформить заказ ещё раз.');
-      return;
-    }
     try {
+      // The server checks prices before committing. Don't delay the first POST
+      // for a second catalog download or a separate status request.
       const pending = await preparePendingOrder({
-        customerName: orderDetails.customerName || '', address: orderDetails.address,
-        phone: orderDetails.phone, fulfillmentType: orderDetails.fulfillmentType,
-        items: refreshedCart, timestamp: orderDetails.timestamp,
-      });
+        ...orderDetails, items: cart, timestamp: orderDetails.timestamp || new Date().toISOString(),
+      }, (created) => { firstRequest.current = postOrder(created); });
       setPendingOrder(pending);
     } catch {
       alert('Не удалось сохранить запрос в браузере. Разрешите локальное хранение данных и повторите оформление. Заказ не отправлен.');
@@ -222,34 +212,7 @@ const handleSearch = (term) => {
 
   const handleRepeatOrder = () => {
     if (lastOrder && lastOrder.length > 0) {
-      const productMapById = new Map();
-
-
-      
-      Object.values(allProducts).forEach((items = []) => {
-        items.forEach((item) => {
-          productMapById.set(item.id, item);
-        });
-      });
-
-
-      const reconstructedCart = [];
-      const missingItems = [];
-
-      lastOrder.forEach((savedItem) => {
-        const product = productMapById.get(savedItem.id);
-
-        if (!product) {
-          missingItems.push(savedItem.name || `ID ${savedItem.id}`);
-          return;
-        }
-
-        const quantity = Number(savedItem.quantity);
-        reconstructedCart.push({
-          ...product,
-          quantity: Number.isFinite(quantity) && quantity > 0 ? quantity : 1,
-        });
-      });
+      const { items: reconstructedCart, missing: missingItems } = restoreCart(lastOrder, catalog);
 
       if (reconstructedCart.length === 0) {
         alert(
@@ -264,12 +227,10 @@ const handleSearch = (term) => {
         alert(`Некоторые товары недоступны и не были добавлены: ${missingItems.join(', ')}`);
       }
 
+      if (cart.length && !window.confirm('Заменить товары в корзине прошлым заказом?')) return;
+      setMissingCount(0);
       setCart(reconstructedCart);
-      if (categories.length > 0) {
-        const firstCategoryName = categories[0].name;
-        setProducts(allProducts[firstCategoryName]);
-        setFilteredProducts(allProducts[firstCategoryName]);
-      }
+      checkoutBackView.current = 'categories';
       setView('checkout');
     } else {
       alert('Предыдущий заказ отсутствует.');
@@ -288,7 +249,9 @@ const handleSearch = (term) => {
         </div>
         <h2 id="order-pending-title" className="checkout-heading">Оформляем заказ</h2>
         <p className="order-pending-status" role="status" aria-live="polite">
-          Ваш заказ обрабатывается
+          {waiting
+            ? 'Проверяем, принят ли заказ. Если связь прервалась, проверка продолжится автоматически. Повторно оформлять заказ не нужно.'
+            : 'Ваш заказ обрабатывается'}
         </p>
       </section>
     </main>
@@ -296,6 +259,13 @@ const handleSearch = (term) => {
 
   return (
     <div className="app-shell">
+      {storageFailed && cart.length > 0 && <p role="status" className="cart-notice">
+        Не удалось сохранить корзину на этом устройстве. Не закрывайте страницу.
+      </p>}
+      {missingCount > 0 && <p role="status" className="cart-notice">
+        Убрали недоступные товары из корзины ({missingCount}).
+        <button type="button" onClick={() => setMissingCount(0)}>Понятно</button>
+      </p>}
       {priceNotice && <p role="status" style={{ padding: '10px', background: '#fff3cd', color: '#664d03' }}>
         Цены обновились. Проверьте сумму заказа.
       </p>}
@@ -314,13 +284,19 @@ const handleSearch = (term) => {
             className="app-logo"
           />
         </picture>
-        {view === 'categories' && lastOrder && lastOrder.length > 0 && (
-          <button
-            className="repeat-order-button fade-in"
-            onClick={handleRepeatOrder}
-          >
-            Повторить прошлый заказ 🔁
-          </button>
+        {view === 'categories' && (cart.length > 0 || lastOrder.length > 0) && (
+          <div className="cart-actions">
+            {cart.length > 0 && (
+              <button type="button" className="checkout-button" onClick={handleCheckout}>
+                Корзина ({cart.length})
+              </button>
+            )}
+            {lastOrder.length > 0 && (
+              <button type="button" className="repeat-order-button fade-in" onClick={handleRepeatOrder}>
+                Повторить прошлый заказ 🔁
+              </button>
+            )}
+          </div>
         )}
       </header>
       {view === 'categories' && (
@@ -405,9 +381,10 @@ const handleSearch = (term) => {
       )}
       {view === 'checkout' && (
         <Checkout
+          initialDetails={checkoutDetails}
           cart={cart}
           onSubmit={handleOrderSubmit}
-          onBack={() => setView('products')}
+          onBack={() => setView(checkoutBackView.current)}
           onAdd={handleAddToCart}
           onRemove={handleRemoveFromCart}
           onSetQuantity={handleSetCartQuantity}

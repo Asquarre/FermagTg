@@ -14,9 +14,7 @@ function dateParts(iso) {
 function buildSheetRequests(order, title) {
   const sheetId = order.sheetId;
   const p = order.payload;
-  // Match the original sheet date (server timezone), while message/title use UTC+5.
-  const d = new Date(order.createdAt);
-  const date = `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}.${d.getFullYear()}`;
+  const { date } = dateParts(order.createdAt);
   const cell = (value) => ({ userEnteredValue: typeof value === 'number' ? { numberValue: value } : { stringValue: String(value ?? '') } });
   const rows = [
     ['Адрес:', p.address], ['Покупатель:', p.customerName], ['Телефон:', p.phone],
@@ -101,11 +99,12 @@ function createIntegrations(env = process.env, dependencies = {}) {
   };
   return {
     sheets: {
-      async find(id) { return findIn(await listSheets(), id); },
-      async ensure(order) {
-      const all = await listSheets();
-      const accepted = findIn(all, order.id);
-      if (accepted) { checkHash(accepted, order); return false; }
+      async lookup(id) {
+        const all = await listSheets();
+        return { existing: findIn(all, id), all };
+      },
+      async ensure(order, all) {
+      // Reuse the lookup from this request. The atomic addSheet still arbitrates races.
       const existing = all.find((sheet) => sheet.properties.sheetId === order.sheetId);
       if (existing) {
         throw new Error('Sheet identifier collision; refusing to overwrite another sheet');

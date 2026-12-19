@@ -29,6 +29,6 @@ function createLocalCatalog(directory, secret) {
   const catalog = require('../src/data/catalog.generated.json');
   const service = createCatalogService({ catalog, store });
   const getCatalog = async () => (await store.read()) ? service.catalog() : catalog;
-  return createCatalogHandlers({ service, getCatalog, secret });
+  return { ...createCatalogHandlers({ service, getCatalog, secret }), getCatalog };
 }
 module.exports = { createLocalCatalog };

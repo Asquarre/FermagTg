@@ -7,13 +7,13 @@ const catalog = { productsByCategory: { Test: [
   { id: '0012', name: 'Хлеб', catalogueName: 'Хлеб', price: 150 },
   { id: '0001', name: 'Молоко', catalogueName: 'Молоко цельное', price: 250 },
 ] } };
-const body = () => ({ orderId: randomUUID(), customerName: 'Тест', phone: '+77001234567', address: '', fulfillmentType: 'Самовывоз', items: [{id:'0012', price:150, quantity:1.5}] });
+const body = () => ({ orderId: randomUUID(), timestamp: new Date().toISOString(), customerName: 'Тест', phone: '+77001234567', address: '', fulfillmentType: 'Самовывоз', items: [{id:'0012', price:150, quantity:1.5}] });
 function setup(testCatalog = catalog) {
   const saved = [];
   const batches = [], messages = [];
-  const stats = { writes: 0, sends: 0, formattingFails: false, googleResponseLost: false, telegramFails: false };
+  const stats = { reads: 0, writes: 0, sends: 0, formattingFails: false, googleResponseLost: false, telegramFails: false };
   const client = { spreadsheets: {
-    get: async () => ({data:{sheets:structuredClone(saved)}}),
+    get: async () => { stats.reads++; return {data:{sheets:structuredClone(saved)}}; },
     batchUpdate: async ({resource}) => {
       batches.push(resource.requests);
       if (stats.formattingFails) throw Error('Formatting rejected: atomic batch not committed');
@@ -32,7 +32,7 @@ function setup(testCatalog = catalog) {
     return {data:{ok:true}};
   }};
   const env = {GOOGLE_SHEETS_ID:'test',GOOGLE_SHEETS_CREDENTIALS:'{}',TELEGRAM_BOT_TOKEN:'test',TELEGRAM_CHAT_ID:'test'};
-  const makeService = () => createOrderService({...createIntegrations(env, {client, transport}), catalog: testCatalog});
+  const makeService = (options = {}) => createOrderService({...createIntegrations(env, {client, transport}), catalog: testCatalog, ...options});
   return { stats, saved, batches, messages, makeService };
 }
 test('simultaneous requests and cold-start replay create one sheet and one message', async () => {
@@ -100,12 +100,14 @@ test('atomic batch preserves quantities, formulas, formatting and only hidden ID
   for(let i=0;i<150;i++) assert(message.includes(`Товар ${i} `));
 });
 
-test('original basket order, client timestamp, title and single Telegram message are preserved', async () => {
-  const h=setup(), request={...body(),timestamp:'2026-09-12T20:34:56.123Z'};
+test('server receipt time in Almaty, original basket order, title and single Telegram message', async () => {
+  const h=setup(), request={...body(),timestamp:'2026-09-12T20:32:00.000Z'};
   request.items.push({id:'0001',quantity:2,price:250});
-  await h.makeService().submit(request);
+  await h.makeService({now:()=>Date.parse('2026-09-12T20:34:56.123Z')}).submit(request);
+  assert.equal(h.stats.reads,1);
   assert.equal(h.saved[0].properties.title,'123#Тест_13.09_01:34');
   const rows=h.batches[0][1].updateCells.rows;
+  assert.equal(rows[5].values[1].userEnteredValue.stringValue,'13.09.2026');
   assert.equal(rows[8].values[0].userEnteredValue.stringValue,'Хлеб');
   assert.equal(rows[9].values[0].userEnteredValue.stringValue,'Молоко цельное');
   assert.equal(rows[9].values[3].userEnteredValue.formulaValue,'=B10*C10');
@@ -117,6 +119,35 @@ test('original basket order, client timestamp, title and single Telegram message
   // The old canonical hash still matches even when the retry has sorted items.
   await h.makeService().submit({...request,items:[...request.items].reverse()});
   assert.equal(h.stats.writes,1); assert.equal(h.stats.sends,1);
+});
+
+test('fresh legacy payload allowed, expired requests cannot create a sheet but accepted IDs remain confirmable', async () => {
+  const h=setup(), request=body();
+  const now=Date.parse(request.timestamp);
+  const service=h.makeService({now:()=>now});
+  for (const timestamp of [undefined, null, 'broken', now - 300001, now + 300001, new Date(now - 86400000).toISOString()]) {
+    await assert.rejects(service.submit({...request,timestamp}), {status:409});
+  }
+  assert.equal(h.batches.length,0); assert.equal(h.stats.sends,0);
+  const legacy={...request,timestamp:new Date(now - 300000).toISOString()};
+  assert.equal(publicStatus(await service.submit(legacy)).status,'confirmed');
+  const tomorrow=h.makeService({now:()=>now + 86400000});
+  assert.equal(publicStatus(await tomorrow.submit(legacy)).status,'confirmed');
+  assert.equal(h.stats.writes,1); assert.equal(h.stats.sends,1);
+});
+
+test('confirmation waits for formatted Sheets, but not Telegram; replay cannot register another delivery', async () => {
+  const h=setup(), request=body(), tasks=[];
+  let finish;
+  const blocked=new Promise(resolve=>{finish=resolve;});
+  const service=h.makeService({waitUntil:task=>tasks.push(task),telegram:{send:()=>blocked}});
+  const order=await service.submit(request);
+  assert.equal(publicStatus(order).status,'confirmed');
+  assert.equal(h.stats.writes,1); assert.equal(h.stats.reads,1);
+  assert.equal(tasks.length,1);
+  await service.submit(request);
+  assert.equal(tasks.length,1);
+  finish(); await tasks[0];
 });
 
 test('original currency pattern and cell ranges are restored without replacing highlights', () => {

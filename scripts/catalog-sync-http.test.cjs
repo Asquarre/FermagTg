@@ -29,7 +29,8 @@ test('HTTP: XLSX → isolated disk store → catalog JSON → local test order; 
   assert.equal(first.price, products[0].price + 1);
   const orderId = randomUUID();
   const order = await fetch(`${origin}/api/submit-order`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ orderId, items: [{ ...first, quantity: 2 }] }) });
+    body: JSON.stringify({ orderId, timestamp: new Date().toISOString(), customerName: 'Тест',
+      phone: '+77000000000', address: '', fulfillmentType: 'Самовывоз', items: [{ ...first, quantity: 2 }] }) });
   assert.equal((await order.json()).testMode, true);
   const saved = JSON.parse(await fs.readFile(path.join(directory, `${orderId}.json`), 'utf8'));
   assert.equal(saved.total, first.price * 2);

@@ -135,10 +135,10 @@ test('dynamic order validation rejects old prices; accepted ID remains confirmab
   const h = setup(); await h.service.upload(await workbook(), date);
   let accepted = null, sends = 0;
   const service = createOrderService({ catalog: h.service.catalog, sheets: {
-    find: async () => accepted,
+    lookup: async () => ({ existing: accepted }),
     ensure: async (order) => { accepted = order; return true; },
   }, telegram: { send: async () => { sends++; } } });
-  const body = { orderId: '12345678-1234-4123-8123-123456789abc', customerName: 'Тест', phone: '+77001234567', address: '', fulfillmentType: 'Самовывоз', items: [{ id: '0012', price: 150, quantity: 2 }] };
+  const body = { orderId: '12345678-1234-4123-8123-123456789abc', timestamp: new Date().toISOString(), customerName: 'Тест', phone: '+77001234567', address: '', fulfillmentType: 'Самовывоз', items: [{ id: '0012', price: 150, quantity: 2 }] };
   await assert.rejects(service.submit(body), { status: 409 });
   body.items[0].price = 180;
   assert.equal((await service.submit(body)).total, 360);

@@ -43,36 +43,14 @@ export const registerServiceWorker = () => {
     try {
       const registration = await navigator.serviceWorker.register(SERVICE_WORKER_URL);
       attachUpdateHandler(registration);
-      if (registration && typeof registration.update === 'function') {
-        try {
-          await registration.update();
-        } catch (updateError) {
-          console.error('Service Worker update check failed:', updateError);
-        }
-
-        setInterval(() => {
-          registration.update().catch((intervalError) => {
-            console.error('Service Worker periodic update failed:', intervalError);
-          });
-        }, 60 * 1000);
-      }
     } catch (error) {
       console.error('Service Worker registration failed:', error);
     }
   };
 
-  window.addEventListener('load', () => {
-    register();
-
-    let refreshing = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (refreshing) {
-        return;
-      }
-      refreshing = true;
-      window.location.reload();
-    });
-  });
+  // A worker may take control in the middle of checkout. Leave the running
+  // page alone; the next navigation loads the new HTML and hashed JS bundle.
+  window.addEventListener('load', register, { once: true });
 };
 
 export const unregisterServiceWorker = async () => {

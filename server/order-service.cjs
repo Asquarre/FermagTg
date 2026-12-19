@@ -1,4 +1,5 @@
 const { createHash } = require('node:crypto');
+const { isFreshOrder, EXPIRED_MESSAGE } = require('../src/orderTiming');
 
 const validId = (id) => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
 class OrderError extends Error {
@@ -31,54 +32,70 @@ const fingerprint = (payload) => createHash('sha256').update(JSON.stringify({
   ...payload, items: [...payload.items].sort((a, b) => a.id.localeCompare(b.id)),
 })).digest('hex');
 
-function resolveOrderDate(timestamp, now) {
-  if (typeof timestamp === 'string' || typeof timestamp === 'number' || timestamp instanceof Date) {
-    const parsed = new Date(timestamp);
-    if (!Number.isNaN(parsed.getTime())) return parsed;
+async function timed(orderId, stage, operation) {
+  const start = Date.now();
+  try {
+    const result = await operation();
+    console.info('Order stage', { orderId, stage, durationMs: Date.now() - start });
+    return result;
+  } catch (error) {
+    // Never log request bodies, credentials, provider URLs or raw provider errors.
+    const status = error?.response?.status ?? error?.status;
+    console.error('Order stage failed', { orderId, stage, durationMs: Date.now() - start,
+      status: Number.isInteger(status) ? status : 'unknown' });
+    throw error;
   }
-  return new Date(now());
 }
 
 // Stable across requests, cold starts and deployments. Never choose a new sheet ID on retry.
 const sheetIdFor = (id) => (createHash('sha256').update(id.toLowerCase()).digest().readUInt32BE(0) & 0x7fffffff) || 1;
-function createOrderService({ sheets, telegram, catalog, now = Date.now }) {
+function createOrderService({ sheets, telegram, catalog, now = Date.now, waitUntil }) {
   async function submit(body) {
+    const receivedAt = now();
     const payload = normalize(body);
     const hash = fingerprint(payload);
     const id = body.orderId.toLowerCase();
-    const existing = await sheets.find(id);
+    const { existing, all } = await timed(id, 'sheets.lookup', () => sheets.lookup(id));
     if (existing) {
       if (existing.hash && existing.hash !== hash) throw new OrderError(409, 'Этот запрос уже принят с другим составом.');
       return existing;
     }
-    // Confirm an already accepted ID even if the price store is temporarily offline.
-    const currentCatalog = typeof catalog === 'function' ? await catalog() : catalog;
+    // An already committed order remains confirmable even after the retry window.
+    if (!isFreshOrder(body.timestamp, receivedAt)) {
+      console.warn('Order expired', { orderId: id });
+      throw new OrderError(409, EXPIRED_MESSAGE);
+    }
+    const currentCatalog = await timed(id, 'catalog', () => typeof catalog === 'function' ? catalog() : catalog);
     const products = new Map(Object.values(currentCatalog.productsByCategory).flat().map((item) => [item.id, item]));
     const items = payload.items.map((item) => {
       const product = products.get(item.id);
-      if (!product || product.price !== item.price) throw new OrderError(409, 'Каталог изменился. Обновите страницу и проверьте корзину.');
+      if (!product) throw new OrderError(409, 'Товар больше недоступен. Проверьте корзину и удалите недоступные позиции.');
+      if (product.price !== item.price) throw new OrderError(409, 'Цены изменились. Проверьте сумму и подтвердите заказ ещё раз.');
       return { ...item, name: product.name, catalogueName: product.catalogueName || product.name };
     });
     const total = items.reduce((sum, item) => sum + item.quantity * item.price, 0);
     if (!Number.isFinite(total)) throw new OrderError(400, 'Некорректная сумма.');
     if (payload.fulfillmentType === 'Доставка' && total < 25000) throw new OrderError(400, 'Доставка доступна от 25 000 тенге.');
     const order = { id, hash, payload: { ...payload, items }, total,
-      createdAt: resolveOrderDate(body.timestamp, now).toISOString(), sheetId: sheetIdFor(id), sheetsDone: false };
-    const created = await sheets.ensure(order);
+      createdAt: new Date(receivedAt).toISOString(), sheetId: sheetIdFor(id), sheetsDone: false };
+    const created = await timed(id, 'sheets.write', () => sheets.ensure(order, all));
     order.sheetsDone = true;
     // Only the request that received a successful CREATE response sends Telegram.
     // Replays and ambiguous Google responses must not resend the entire order.
     if (created) {
-      try {
-        await telegram.send(order);
-        console.log('Order completed', { orderId: id });
-      } catch {
+      const delivery = timed(id, 'telegram', () => telegram.send(order)).catch(() => {
         console.error('Order saved; Telegram delivery failed or unknown', { orderId: id });
-      }
+      });
+      if (waitUntil) waitUntil(delivery);
+      else await delivery;
     }
     return order;
   }
-  return { submit, find: (id) => sheets.find(id.toLowerCase()) };
+  async function find(id) {
+    const key = id.toLowerCase();
+    return (await timed(key, 'sheets.status', () => sheets.lookup(key))).existing;
+  }
+  return { submit, find };
 }
 function publicStatus(order) {
   return { orderId: order.id, status: order.sheetsDone ? 'confirmed' : 'processing', retryAfterMs: 5000 };

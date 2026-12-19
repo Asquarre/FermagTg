@@ -5,18 +5,18 @@ import AnimatedNumber from './AnimatedNumber';
 import { TransitionGroup, CSSTransition } from "react-transition-group";
 import { formatPrice } from '../utils';
 
-const Checkout = ({ onSubmit, cart, onBack, onAdd, onRemove, onSetQuantity, onDelete }) => {
-  const [customerName, setCustomerName] = useState("");
-  const [address, setAddress] = useState("");
-  const [phone, setPhone] = useState("");
+const Checkout = ({ onSubmit, cart, onBack, onAdd, onRemove, onSetQuantity, onDelete, initialDetails }) => {
+  const [customerName, setCustomerName] = useState(initialDetails?.customerName || "");
+  const [address, setAddress] = useState(initialDetails?.address || "");
+  const [phone, setPhone] = useState(initialDetails?.phone || "");
   const [isLoading, setIsLoading] = useState(false);
   const submitting = useRef(false);
-  const [fulfillmentType, setFulfillmentType] = useState("delivery");
+  const [fulfillmentType, setFulfillmentType] = useState(initialDetails?.fulfillmentType === 'Самовывоз' ? 'pickup' : 'delivery');
   const [quantityDrafts, setQuantityDrafts] = useState({});
   const [focusedItemId, setFocusedItemId] = useState(null);
 
   const total = cart.reduce((acc, item) => acc + item.quantity * item.price, 0);
-  const DELIVERY_THRESHOLD = 24999;
+  const DELIVERY_THRESHOLD = 25000;
   const isDeliveryAvailable = total >= DELIVERY_THRESHOLD;
 
   useEffect(() => {

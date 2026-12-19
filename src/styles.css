@@ -67,6 +67,44 @@ body {
   margin-bottom: -4px;
 }
 
+.cart-actions {
+  margin-left: auto;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cart-actions .repeat-order-button {
+  margin: 0;
+}
+
+.cart-actions:has(> .repeat-order-button:only-child) {
+  margin-top: -40px;
+}
+
+.cart-actions:has(> .checkout-button) button {
+  padding: 10px 14px;
+  min-height: 44px;
+  font-size: clamp(14px, 3.7vw, 17px);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.cart-notice {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fff3cd;
+  color: #664d03;
+}
+
+.cart-notice button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+}
+
 .order-pending {
   min-height: 80vh;
   min-height: 80svh;
