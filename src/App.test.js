@@ -165,6 +165,30 @@ test('restoring a draft updates live prices and never starts an order', async ()
   expect(localStorage.getItem(PENDING_ORDER_KEY)).toBeNull();
 });
 
+test('a category removed while browsing disappears and the other cart item is repriced and saved', async () => {
+  const changed = JSON.parse(JSON.stringify(catalog));
+  const removed = changed.categories.shift();
+  const oldProduct = changed.productsByCategory[removed.name][0];
+  delete changed.productsByCategory[removed.name];
+  const kept = Object.values(changed.productsByCategory).flat()[0];
+  saveCart([{ ...oldProduct, quantity: 1 }, { ...kept, quantity: 2.5 }]);
+  kept.price += 15;
+  global.fetch = jest.fn().mockResolvedValueOnce(response(200, catalog)).mockResolvedValue(response(200, changed));
+  render(<App />);
+  await act(async () => {});
+  fireEvent.click(screen.getByRole('button', { name: removed.name }));
+  expect(screen.getByRole('heading', { name: 'Продукты' })).toBeInTheDocument();
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(screen.getByRole('heading', { name: 'КАТЕГОРИИ' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: removed.name })).toBeNull();
+  expect(screen.getByText(/Убрали недоступные товары/)).toBeInTheDocument();
+  expect(screen.getByText(/Цены обновились/)).toBeInTheDocument();
+  expect(JSON.parse(localStorage.getItem(CART_KEY))).toEqual([{ id: kept.id, quantity: 2.5 }]);
+  fireEvent.click(screen.getByRole('button', { name: 'Корзина (1)' }));
+  expect(JSON.parse(screen.getByTestId('restored-cart').textContent)).toEqual([{ ...kept, quantity: 2.5 }]);
+  expect(global.fetch).not.toHaveBeenCalledWith('/api/submit-order', expect.anything());
+});
+
 test('cancelling repeat keeps the current draft, confirming replaces it', () => {
   saveCart([{ ...productForOrder, quantity: 3 }]);
   saveLastOrder([{ ...productForOrder, quantity: 7 }]);

@@ -6,14 +6,15 @@ import SearchBar from './components/SearchBar';
 import AnimatedNumber from './components/AnimatedNumber';
 import { formatPrice } from './utils';
 import { useLiveCatalog, updateCartPrices, pricesDiffer } from './liveCatalog';
+import { useResumeUpdate } from './useResumeUpdate';
 import { loadLastOrder, saveLastOrder } from './orderStorage';
-import { loadCart, restoreCart, saveCart } from './cartStorage';
+import { loadCart, restoreCart, saveCart, loadCartNotice, clearCartNotice } from './cartStorage';
 import { loadPendingOrder, preparePendingOrder, clearPendingOrder, postOrder, trackOrder } from './pendingOrder';
 
 
 const App = () => {
-  const [products, setProducts] = useState([]);
-  const [filteredProducts, setFilteredProducts] = useState([]);
+  const [selectedCategory, setSelectedCategory] = useState(null);
+  const [searchTerm, setSearchTerm] = useState('');
   const [lastOrder, setLastOrder] = useState(loadLastOrder);
   const [view, setView] = useState('categories'); // 'categories', 'products', 'checkout'
   const [pendingOrder, setPendingOrder] = useState(loadPendingOrder);
@@ -23,12 +24,18 @@ const App = () => {
   const { catalog } = useLiveCatalog(Boolean(pendingOrder));
   const [draft] = useState(() => loadCart(catalog));
   const [cart, setCart] = useState(draft.items);
-  const [missingCount, setMissingCount] = useState(draft.missing.length);
+  const [notice] = useState(loadCartNotice);
+  useEffect(clearCartNotice, []);
+  const [missingCount, setMissingCount] = useState(draft.missing.length + notice.missingCount);
   const [storageFailed, setStorageFailed] = useState(false);
   const checkoutBackView = useRef('categories');
   const categories = catalog.categories;
   const allProducts = catalog.productsByCategory;
-  const [priceNotice, setPriceNotice] = useState(false);
+  const products = allProducts[selectedCategory] || [];
+  const filteredProducts = searchTerm ? [...products].sort((a, b) =>
+    Number(b.name.toLowerCase().includes(searchTerm)) - Number(a.name.toLowerCase().includes(searchTerm))
+  ) : products;
+  const [priceNotice, setPriceNotice] = useState(Boolean(notice.priceNotice));
   const cartRef = useRef(cart);
   cartRef.current = cart;
   const catalogRef = useRef(catalog);
@@ -39,17 +46,26 @@ const App = () => {
     if (!pendingOrder) setStorageFailed(!saveCart(cart));
   }, [cart, pendingOrder]);
 
-  useEffect(() => {
-    const byId = new Map(Object.values(catalog.productsByCategory).flat().map((p) => [p.id, p]));
-    setProducts((items) => items.map((item) => byId.get(item.id) || item));
-    setFilteredProducts((items) => items.map((item) => byId.get(item.id) || item));
+  useResumeUpdate({
+    blocked: view === 'checkout' || Boolean(pendingOrder) || storageFailed,
+    cart, missingCount, priceNotice,
+  });
+
+  useLayoutEffect(() => {
+    if (view === 'products' && !catalog.productsByCategory[selectedCategory]?.length) {
+      setView('categories');
+    }
+  }, [catalog, selectedCategory, view]);
+
+  useLayoutEffect(() => {
     // Never change the frozen request while its acceptance is being checked.
     if (!pendingOrder) {
       const updated = updateCartPrices(cartRef.current, catalog);
-      if (pricesDiffer(cartRef.current, updated)) {
-        setPriceNotice(true);
-        setCart(updated);
-      }
+      const removed = cartRef.current.length - updated.length;
+      const repriced = pricesDiffer(cartRef.current, updated);
+      if (removed) setMissingCount(count => count + removed);
+      if (repriced) setPriceNotice(true);
+      if (removed || repriced) setCart(updated);
     }
   }, [catalog, pendingOrder]);
 
@@ -91,15 +107,15 @@ const App = () => {
     });
   }, [pendingOrder]);
   const handleSelectCategory = (categoryName) => {
-    const categoryProducts = allProducts[categoryName] || [];
-    setProducts(categoryProducts);
-    setFilteredProducts(categoryProducts);
+    setSelectedCategory(categoryName);
+    setSearchTerm('');
     setView('products');
   };
 
   const handleAddToCart = (productId) => {
     const product = products.find((p) => p.id === productId);
     const existingItem = cart.find((item) => item.id === productId);
+    if (!existingItem && !product) return;
 
     if (existingItem) {
       setCart(
@@ -165,24 +181,6 @@ const App = () => {
   const handleDeleteFromCart = (productId) => {
     setCart(cart.filter((item) => item.id !== productId));
   };
-
-const handleSearch = (term) => {
-  if (term.trim() === '') {
-    setFilteredProducts(products);
-    return;
-  }
-
-  const termLower = term.toLowerCase();
-
-  const reordered = products.slice().sort((a, b) => {
-    const aMatches = a.name.toLowerCase().includes(termLower) ? 1 : 0;
-    const bMatches = b.name.toLowerCase().includes(termLower) ? 1 : 0;
-    // Sort so that matching products come first
-    return bMatches - aMatches;
-  });
-
-  setFilteredProducts(reordered);
-};
 
   const handleCheckout = () => {
     if (cart.length === 0) {
@@ -308,7 +306,7 @@ const handleSearch = (term) => {
       )}
       {view === 'products' && (
         <>
-          <SearchBar onSearch={handleSearch} />
+          <SearchBar onSearch={term => setSearchTerm(term.trim().toLowerCase())} />
           <ProductList
             products={filteredProducts}
             onAdd={handleAddToCart}

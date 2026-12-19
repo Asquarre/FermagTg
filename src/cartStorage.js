@@ -1,4 +1,26 @@
 export const CART_KEY = 'cart:v1';
+const NOTICE_KEY = 'cartNotice:v1';
+
+// The price request can finish just before a version check reloads the page.
+// Carry only the notices across that reload, never the checkout form.
+export function rememberCartNotice(missingCount, priceNotice) {
+  if (!missingCount && !priceNotice) return;
+  try {
+    sessionStorage.setItem(NOTICE_KEY, JSON.stringify({ missingCount, priceNotice }));
+  } catch { /* The cart itself is already saved in localStorage. */ }
+}
+
+export function loadCartNotice() {
+  try {
+    const notice = JSON.parse(sessionStorage.getItem(NOTICE_KEY));
+    if (Number.isSafeInteger(notice?.missingCount) && notice.missingCount >= 0) return notice;
+  } catch { /* No readable notice in this tab. */ }
+  return { missingCount: 0, priceNotice: false };
+}
+
+export function clearCartNotice() {
+  try { sessionStorage.removeItem(NOTICE_KEY); } catch { /* Storage is optional. */ }
+}
 
 // Match by exact code across categories. Prices and all display fields come
 // from this build's catalog, never from the contents of localStorage.
@@ -28,11 +50,23 @@ export function loadCart(catalog) {
   return { items: [], missing: [] };
 }
 
+const encodeCart = (cart) => JSON.stringify(cart.map(({ id, quantity }) => ({ id, quantity })));
+
+// Another tab may have edited or checked out this draft while we were away.
+// Never overwrite its version just to perform a background update.
+export function isCartSaved(cart) {
+  try {
+    const saved = localStorage.getItem(CART_KEY);
+    return cart.length ? saved === encodeCart(cart) : saved === null;
+  } catch {
+    return false;
+  }
+}
+
 export function saveCart(cart) {
   try {
     if (cart.length) {
-      const saved = cart.map(({ id, quantity }) => ({ id, quantity }));
-      localStorage.setItem(CART_KEY, JSON.stringify(saved));
+      localStorage.setItem(CART_KEY, encodeCart(cart));
     } else {
       localStorage.removeItem(CART_KEY);
     }

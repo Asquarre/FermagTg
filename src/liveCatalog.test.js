@@ -21,3 +21,21 @@ test('incomplete or invalid live catalog is not silently accepted', () => {
   Object.values(data.productsByCategory).flat()[0].price = -1;
   expect(() => mergeLivePrices(data)).toThrow();
 });
+
+test('deleting one product does not block other prices or confuse a move with a deletion', () => {
+  const data = JSON.parse(JSON.stringify(catalog));
+  const [first, second] = Object.values(data.productsByCategory);
+  const removed = first.shift();
+  const moved = first.shift();
+  second.push(moved);
+  const original = moved.price;
+  moved.price += 10;
+  const live = mergeLivePrices(data);
+  const cart = [{ ...removed, quantity: 2 }, { ...moved, price: original, quantity: 1.5 }];
+  const updated = updateCartPrices(cart, live);
+  expect(updated).toHaveLength(1);
+  expect(updated[0]).toMatchObject({ id: moved.id, quantity: 1.5, price: original + 10 });
+  expect(pricesDiffer(cart, updated)).toBe(true);
+  expect(Object.values(live.productsByCategory).flat().some(p => p.id === removed.id)).toBe(false);
+  expect(pricesDiffer([cart[0], updated[0]], updated)).toBe(false);
+});
